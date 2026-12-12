@@ -671,6 +671,7 @@ pub fn request(
                     lock_scale: draft.options.lock_scale,
                     pelvis_offset: draft.options.pelvis,
                     secondary: (draft.scene.models[i].submodel > 0).then_some(draft.scene.models[i].submodel),
+                    ..Default::default()
                 },
             )
             .map(Llsd::Binary)

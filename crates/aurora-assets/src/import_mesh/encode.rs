@@ -32,6 +32,10 @@ pub struct Options {
     pub lock_scale: bool,
     pub pelvis_offset: f32,
     pub secondary: Option<u32>,
+    /// Shift added to every LOD's `PositionDomain` (and `physics_convex`
+    /// bounds when analyzed hulls exist), leaving quantized vertices untouched
+    /// (`LLModel::writeModel` `position_offset`, AlchemyViewer/Alchemy#621).
+    pub position_offset: Vec3,
 }
 
 fn floats(values: impl IntoIterator<Item = f32>) -> Llsd {
@@ -74,6 +78,10 @@ fn compressed(value: &Llsd, mode: CompressionMode) -> Result<Vec<u8>, AssetError
 }
 
 pub fn lod(model: &Model, include_skin: bool) -> Result<Llsd, AssetError> {
+    lod_with_offset(model, include_skin, Vec3::ZERO)
+}
+
+fn lod_with_offset(model: &Model, include_skin: bool, position_offset: Vec3) -> Result<Llsd, AssetError> {
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
     for face in &model.faces {
@@ -84,6 +92,11 @@ pub fn lod(model: &Model, include_skin: bool) -> Result<Llsd, AssetError> {
             max = max.max(point);
         }
     }
+    let (domain_min, domain_max) = if position_offset == Vec3::ZERO {
+        (min, max)
+    } else {
+        (min + position_offset, max + position_offset)
+    };
     let mut faces = Vec::new();
     for face in &model.faces {
         if face.vertices.len() < 3 || face.indices.is_empty() {
@@ -131,7 +144,7 @@ pub fn lod(model: &Model, include_skin: bool) -> Result<Llsd, AssetError> {
         for index in &face.indices {
             indices.extend((*index as u16).to_le_bytes());
         }
-        let mut data = llsd_map! { "Position" => Llsd::Binary(positions), "PositionDomain" => llsd_map! { "Min" => floats(min.to_array()), "Max" => floats(max.to_array()) },
+        let mut data = llsd_map! { "Position" => Llsd::Binary(positions), "PositionDomain" => llsd_map! { "Min" => floats(domain_min.to_array()), "Max" => floats(domain_max.to_array()) },
         "Normal" => Llsd::Binary(normals), "TexCoord0" => Llsd::Binary(uv), "TexCoord0Domain" => llsd_map! {"Min" => floats(uv_min), "Max" => floats(uv_max)}, "TriangleList" => Llsd::Binary(indices) };
         if include_skin {
             data.insert("Weights", Llsd::Binary(weights));
@@ -173,7 +186,7 @@ fn skin(skin: &Skin, options: Options) -> Result<Llsd, AssetError> {
     Ok(data)
 }
 
-fn convex(physics: &process::Physics) -> Result<Llsd, AssetError> {
+fn convex(physics: &process::Physics, position_offset: Vec3) -> Result<Llsd, AssetError> {
     if physics.hulls.len() > 256
         || physics.hulls.iter().any(|h| !(3..=256).contains(&h.vertices.len()))
         || physics.base.as_ref().is_some_and(|h| h.vertices.len() > 256)
@@ -203,7 +216,14 @@ fn convex(physics: &process::Physics) -> Result<Llsd, AssetError> {
             .flat_map(|p| (0..3).flat_map(|axis| quantize(p[axis], min[axis], max[axis]).to_le_bytes()))
             .collect()
     };
-    let mut data = llsd_map! { "Min" => floats(min.to_array()), "Max" => floats(max.to_array()) };
+    // The simulator keeps analyzed hulls in their domain, but fits a bounding
+    // hull alone to the box (`LLModel::writeModel`, AlchemyViewer/Alchemy#621).
+    let (domain_min, domain_max) = if !physics.hulls.is_empty() && position_offset != Vec3::ZERO {
+        (min + position_offset, max + position_offset)
+    } else {
+        (min, max)
+    };
+    let mut data = llsd_map! { "Min" => floats(domain_min.to_array()), "Max" => floats(domain_max.to_array()) };
     if !physics.hulls.is_empty() {
         data.insert(
             "HullList",
@@ -262,6 +282,9 @@ fn asset_with_face_limit(
     face_limit: usize,
     mode: CompressionMode,
 ) -> Result<Vec<u8>, AssetError> {
+    if !options.position_offset.is_finite() {
+        return Err(AssetError::invalid("mesh position offset"));
+    }
     let high = lods[3].as_ref().ok_or_else(|| AssetError::invalid("mesh has no high LOD"))?;
     if high.faces.len() > face_limit {
         return Err(AssetError::TooLarge("mesh textureable faces"));
@@ -275,7 +298,7 @@ fn asset_with_face_limit(
     let has_decomposition = decomposition.base.is_some() || !decomposition.hulls.is_empty();
     let secondary = options.secondary.filter(|_| !has_decomposition);
     if has_decomposition || secondary.is_some() {
-        sections.push(("physics_convex", convex(decomposition)?));
+        sections.push(("physics_convex", convex(decomposition, options.position_offset)?));
     }
     for (index, key) in ["lowest_lod", "low_lod", "medium_lod", "high_lod"].into_iter().enumerate() {
         if let Some(model) = &lods[index] {
@@ -295,14 +318,17 @@ fn asset_with_face_limit(
             {
                 return Err(AssetError::invalid("missing or invalid LOD skin weights"));
             }
-            sections.push((key, lod(model, options.skin && high.skin.is_some())?));
+            sections.push((
+                key,
+                lod_with_offset(model, options.skin && high.skin.is_some(), options.position_offset)?,
+            ));
         }
     }
     if secondary.is_none()
         && decomposition.hulls.is_empty()
         && let Some(model) = physics
     {
-        sections.push(("physics_mesh", lod(model, false)?));
+        sections.push(("physics_mesh", lod_with_offset(model, false, options.position_offset)?));
     }
     let encode_section = |(key, value)| compressed(&value, mode).map(|bytes| (key, bytes));
     let sections: Vec<_> = match mode {
@@ -500,5 +526,144 @@ mod tests {
         assert_eq!(convex["Positions"].as_binary().len(), vertices * 6);
         assert_eq!(convex["BoundingVerts"].as_binary().len(), vertices * 6);
         assert!(!convex.has("Position"));
+    }
+
+    #[test]
+    fn position_offset_shifts_lod_domains_and_keeps_quantized_vertices() {
+        let model = triangle();
+        let lods = std::array::from_fn(|_| Some(model.clone()));
+        let offset = Vec3::new(0.25, -0.5, 0.125);
+        let centered = asset(&lods, None, &process::Physics::default(), Options::default()).expect("centered");
+        let zero = asset(
+            &lods,
+            None,
+            &process::Physics::default(),
+            Options {
+                position_offset: Vec3::ZERO,
+                ..Default::default()
+            },
+        )
+        .expect("zero offset");
+        assert_eq!(zero, centered, "zero position_offset encodes byte-identically");
+
+        let shifted = asset(
+            &lods,
+            None,
+            &process::Physics::default(),
+            Options {
+                position_offset: offset,
+                ..Default::default()
+            },
+        )
+        .expect("shifted");
+        let header = crate::parse_mesh_header(&shifted).expect("header");
+        for (lod_index, key) in ["lowest_lod", "low_lod", "medium_lod", "high_lod"].into_iter().enumerate() {
+            let base_lod = section(&centered, key);
+            let shifted_lod = section(&shifted, key);
+            assert_eq!(
+                shifted_lod.at(0)["Position"].as_binary(),
+                base_lod.at(0)["Position"].as_binary(),
+                "{key}: quantized vertex bytes stay untouched"
+            );
+            let base_min = Vec3::from_array(base_lod.at(0)["PositionDomain"]["Min"].as_vec3());
+            let base_max = Vec3::from_array(base_lod.at(0)["PositionDomain"]["Max"].as_vec3());
+            let got_min = Vec3::from_array(shifted_lod.at(0)["PositionDomain"]["Min"].as_vec3());
+            let got_max = Vec3::from_array(shifted_lod.at(0)["PositionDomain"]["Max"].as_vec3());
+            assert!(got_min.distance(base_min + offset) < 1e-6, "{key}: Min shifted");
+            assert!(got_max.distance(base_max + offset) < 1e-6, "{key}: Max shifted");
+
+            let range = header.lods[lod_index].expect("LOD section");
+            let faces = crate::decode_mesh_lod(&shifted[range.0..range.0 + range.1]).expect("decode");
+            assert!(
+                Vec3::from_array(faces[0].positions[0]).distance(Vec3::ZERO + offset) < 1e-4,
+                "{key}: decoded vertex 0 shifted"
+            );
+            assert!(
+                Vec3::from_array(faces[0].positions[1]).distance(Vec3::X + offset) < 1e-4,
+                "{key}: decoded vertex 1 shifted"
+            );
+            assert!(
+                Vec3::from_array(faces[0].positions[2]).distance(Vec3::Y + offset) < 1e-4,
+                "{key}: decoded vertex 2 shifted"
+            );
+        }
+    }
+
+    #[test]
+    fn position_offset_shifts_analyzed_convex_hulls_but_not_base_hull_alone() {
+        let model = triangle();
+        let lods = [None, None, None, Some(model.clone())];
+        let hull = process::base_hull(&model).expect("base hull");
+        let offset = Vec3::new(0.25, -0.5, 0.125);
+        let opts = Options {
+            position_offset: offset,
+            ..Default::default()
+        };
+
+        // Base hull only (no analyzed hulls): physics_convex domain stays unshifted.
+        let base_only = process::Physics {
+            base: Some(hull.clone()),
+            hulls: Vec::new(),
+        };
+        let base_centered = asset(&lods, None, &base_only, Options::default()).expect("base centered");
+        let base_shifted = asset(&lods, None, &base_only, opts).expect("base shifted");
+        assert_eq!(
+            raw_section(&base_shifted, "physics_convex"),
+            raw_section(&base_centered, "physics_convex"),
+            "base hull alone is not shifted"
+        );
+
+        // Analyzed hulls present: Min/Max shift while quantized Positions and BoundingVerts stay identical.
+        let analyzed = process::Physics {
+            base: Some(hull.clone()),
+            hulls: vec![hull],
+        };
+        let analyzed_centered = asset(&lods, None, &analyzed, Options::default()).expect("analyzed centered");
+        let analyzed_shifted = asset(&lods, None, &analyzed, opts).expect("analyzed shifted");
+        let c_base = section(&analyzed_centered, "physics_convex");
+        let c_shift = section(&analyzed_shifted, "physics_convex");
+        assert_eq!(c_shift["Positions"].as_binary(), c_base["Positions"].as_binary());
+        assert_eq!(c_shift["BoundingVerts"].as_binary(), c_base["BoundingVerts"].as_binary());
+        let base_min = Vec3::from_array(c_base["Min"].as_vec3());
+        let base_max = Vec3::from_array(c_base["Max"].as_vec3());
+        assert!(Vec3::from_array(c_shift["Min"].as_vec3()).distance(base_min + offset) < 1e-6);
+        assert!(Vec3::from_array(c_shift["Max"].as_vec3()).distance(base_max + offset) < 1e-6);
+
+        let base_header = crate::parse_mesh_header(&analyzed_centered).expect("base header");
+        let base_range = base_header.physics_convex.expect("base physics_convex");
+        let decoded_base = crate::mesh_physics::decode(&analyzed_centered[base_range.0..base_range.0 + base_range.1]).expect("decode");
+        let header = crate::parse_mesh_header(&analyzed_shifted).expect("header");
+        let range = header.physics_convex.expect("physics_convex");
+        let decoded = crate::mesh_physics::decode(&analyzed_shifted[range.0..range.0 + range.1]).expect("decode");
+        assert_eq!(decoded.hulls.len(), 1);
+        assert_eq!(decoded.hulls[0].positions.len(), decoded_base.hulls[0].positions.len());
+        for p in &decoded.hulls[0].positions {
+            let p = Vec3::from_array(*p);
+            assert!(
+                decoded_base.hulls[0]
+                    .positions
+                    .iter()
+                    .any(|q| (Vec3::from_array(*q) + offset).distance(p) < 1e-4),
+                "decoded hull point {p} matches a base hull point shifted by {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonfinite_position_offset_is_rejected() {
+        let model = triangle();
+        let lods = [None, None, None, Some(model)];
+        for bad in [Vec3::NAN, Vec3::INFINITY, Vec3::NEG_INFINITY] {
+            let err = asset(
+                &lods,
+                None,
+                &process::Physics::default(),
+                Options {
+                    position_offset: bad,
+                    ..Default::default()
+                },
+            );
+            assert!(err.is_err(), "expected error for {bad:?}");
+        }
     }
 }
